@@ -1,12 +1,49 @@
-﻿venv/
-.venv/
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+
+# Virtual environments
+venv/
+.venv/
+test_env/
+college_rag_env/
+
+# Environment variables
 .env
 .env.*
-vector_db/
-chroma_db/
-.vscode/
 
-# Private or permission-unverified source documents
+# Vector databases
+vector_db/
+vector_db_v2/
+chroma_db/
+
+# Private college documents
 Data/
+data/
+*.pdf
+
+# Local evaluation results
+evaluation_*.csv
+
+# Backup files
+*_backup_*.py
+*.zip
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Testing
+.pytest_cache/
+.coverage
