@@ -156,7 +156,7 @@ def create_rag_documents(records):
 
 pdf_path = Path(
     "Data/Raw_Data/"
-    "cse_sessional_exam_timetable_april_2026_sem_iv_vi.pdf.pdf"
+    "cse_sessional_exam_timetable_april_2026_sem_iv_vi.pdf"
 )
 
 records = parse_timetable(pdf_path)

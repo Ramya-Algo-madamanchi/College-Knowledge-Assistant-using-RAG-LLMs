@@ -1,220 +1,257 @@
-import os
 import re
-
+import json
+import hashlib
 import pdfplumber
-from pypdf import PdfReader
+import pymupdf
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pathlib import Path
+from collections import Counter, defaultdict
+
 from sentence_transformers import SentenceTransformer
-import chromadb
+
+from langchain_text_splitters import (
+    RecursiveCharacterTextSplitter
+)
+
+from .pdf_loader import (
+    load_all_pdfs,
+    DATA_DIR
+)
 
 
 # ============================================================
-# PATHS
+# 1. CONFIGURATION
 # ============================================================
 
-BASE_DIR = os.path.dirname(
-    os.path.dirname(
-        os.path.dirname(
-            os.path.abspath(__file__)
-        )
+PROCESSED_DIR = Path(DATA_DIR).parent / "Processed"
+
+CHUNKS_FILE = PROCESSED_DIR / "chunks.json"
+
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+
+
+CHUNK_CONFIG = {
+
+    "regulation": {
+        "size": 1000,
+        "overlap": 150
+    },
+
+    "syllabus": {
+        "size": 1000,
+        "overlap": 150
+    },
+
+    "notification": {
+        "size": 800,
+        "overlap": 100
+    },
+
+    "registration": {
+        "size": 800,
+        "overlap": 100
+    },
+
+    "examination": {
+        "size": 800,
+        "overlap": 100
+    },
+
+    "code_of_conduct": {
+        "size": 900,
+        "overlap": 120
+    },
+
+    "newsletter": {
+        "size": 800,
+        "overlap": 100
+    },
+
+    "general": {
+        "size": 900,
+        "overlap": 120
+    }
+}
+
+
+# ============================================================
+# 2. TEXT NORMALIZATION
+# ============================================================
+
+def normalize_text(text):
+
+    return " ".join(
+        text.lower().split()
     )
-)
-
-DATA_DIR = os.path.join(
-    BASE_DIR,
-    "Data",
-    "Raw_Data"
-)
-
-VECTOR_DB_DIR = os.path.join(
-    BASE_DIR,
-    "vector_db"
-)
 
 
 # ============================================================
-# 1. NORMAL PDF LOADER
+# 3. GENERATE UNIQUE CHUNK ID
 # ============================================================
 
-def load_pdf(pdf_path):
+def generate_chunk_id(text, metadata):
 
-    reader = PdfReader(pdf_path)
+    content = (
+        f"{metadata.get('source', '')}|"
+        f"{metadata.get('page', '')}|"
+        f"{metadata.get('month', '')}|"
+        f"{metadata.get('year', '')}|"
+        f"{normalize_text(text)}"
+    )
 
-    documents = []
-
-    for page_number, page in enumerate(
-        reader.pages,
-        start=1
-    ):
-
-        text = page.extract_text()
-
-        if not text:
-            continue
-
-        text = text.strip()
-
-        if not text:
-            continue
-
-        documents.append({
-            "text": text,
-            "metadata": {
-                "document_type": "normal",
-                "source": pdf_path,
-                "page": page_number
-            }
-        })
-
-    return documents
+    return hashlib.sha256(
+        content.encode("utf-8")
+    ).hexdigest()
 
 
 # ============================================================
-# 2. CALENDAR LOADER
+# 4. RECURSIVE TEXT SPLITTING
 # ============================================================
 
-def load_calendar_pdf(pdf_path):
-    """
-    Extract academic calendar using pdfplumber layout=True.
+def recursive_split(text, document_type):
 
-    Each month becomes a separate document so that
-    events retain the correct month and year.
-    """
-
-    calendar_documents = []
-
-    with pdfplumber.open(pdf_path) as pdf:
-
-        for page_number, page in enumerate(
-            pdf.pages,
-            start=1
-        ):
-
-            text = page.extract_text(
-                layout=True
-            )
-
-            if not text:
-                continue
-
-            month_pattern = re.compile(
-                r"(?m)^\s*"
-                r"(January|February|March|April|May|June|"
-                r"July|August|September|October|November|December)"
-                r"\s+(\d{4})\s+Date Description"
-            )
-
-            matches = list(
-                month_pattern.finditer(text)
-            )
-
-            if not matches:
-
-                print(
-                    f"WARNING: No calendar months found "
-                    f"in {os.path.basename(pdf_path)}, "
-                    f"page {page_number}"
-                )
-
-                continue
-
-            for index, match in enumerate(matches):
-
-                month = match.group(1)
-                year = match.group(2)
-
-                start = match.start()
-
-                if index + 1 < len(matches):
-
-                    end = matches[
-                        index + 1
-                    ].start()
-
-                else:
-
-                    end = len(text)
-
-                month_text = text[
-                    start:end
-                ].strip()
-
-                heading_pattern = (
-                    r"^\s*"
-                    + re.escape(month)
-                    + r"\s+"
-                    + re.escape(year)
-                    + r"\s+Date Description"
-                )
-
-                month_text = re.sub(
-                    heading_pattern,
-                    "",
-                    month_text,
-                    count=1
-                ).strip()
-
-                if not month_text:
-                    continue
-
-                document = (
-                    "Academic Calendar\n"
-                    "Academic Year: 2026-27\n"
-                    f"Month: {month} {year}\n\n"
-                    f"{month_text}"
-                )
-
-                metadata = {
-                    "document_type": "calendar",
-                    "source": pdf_path,
-                    "page": page_number,
-                    "month": month,
-                    "year": year
-                }
-
-                calendar_documents.append({
-                    "text": document,
-                    "metadata": metadata
-                })
-
-                print(
-                    f"Loaded calendar: "
-                    f"{os.path.basename(pdf_path)} "
-                    f"-> {month} {year}"
-                )
-
-    return calendar_documents
-
-
-# ============================================================
-# 3. TEXT CHUNKER
-# ============================================================
-
-def create_chunks(documents):
+    config = CHUNK_CONFIG.get(
+        document_type,
+        CHUNK_CONFIG["general"]
+    )
 
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=150
+
+        chunk_size=config["size"],
+
+        chunk_overlap=config["overlap"],
+
+        length_function=len,
+
+        separators=[
+            "\n\n",
+            "\n",
+            ". ",
+            "; ",
+            " ",
+            ""
+        ]
+    )
+
+    return splitter.split_text(text)
+
+
+# ============================================================
+# 5. SECTION-BASED SPLITTING
+# ============================================================
+
+def split_into_sections(text):
+
+    pattern = re.compile(
+        r"(?m)^[ \t]*"
+        r"(\d{1,2}(?:\.\d{1,2})+\.?)"
+        r"[ \t]+(?=[A-Za-z])"
+    )
+
+    matches = list(pattern.finditer(text))
+
+    if not matches:
+
+        return [("", text)]
+
+    sections = []
+
+    introduction = text[
+        :matches[0].start()
+    ].strip()
+
+    if introduction:
+
+        sections.append(
+            ("", introduction)
+        )
+
+    for index, match in enumerate(matches):
+
+        start = match.start()
+
+        if index + 1 < len(matches):
+
+            end = matches[index + 1].start()
+
+        else:
+
+            end = len(text)
+
+        section_text = text[start:end].strip()
+
+        section_number = match.group(1).rstrip(".")
+
+        if section_text:
+
+            sections.append(
+                (section_number, section_text)
+            )
+
+    return sections
+
+
+# ============================================================
+# 6. ACADEMIC DOCUMENT CHUNKING
+# ============================================================
+
+def chunk_academic_document(document):
+
+    text = document["text"]
+
+    metadata = document["metadata"].copy()
+
+    document_type = metadata.get(
+        "document_type",
+        "general"
     )
 
     chunks = []
 
-    for item in documents:
+    section_types = {
+        "regulation",
+        "syllabus",
+        "code_of_conduct"
+    }
 
-        text = item["text"]
-        metadata = item["metadata"]
+    if document_type in section_types:
 
-        split_texts = splitter.split_text(
-            text
+        sections = split_into_sections(text)
+
+    else:
+
+        sections = [("", text)]
+
+    for section_number, section_text in sections:
+
+        split_texts = recursive_split(
+            section_text,
+            document_type
         )
 
-        for chunk in split_texts:
+        for chunk_text in split_texts:
+
+            chunk_text = chunk_text.strip()
+
+            if not chunk_text:
+                continue
 
             chunk_metadata = metadata.copy()
 
+            chunk_metadata["section"] = (
+                section_number
+            )
+
+            chunk_metadata["chunk_type"] = (
+                "section"
+                if section_number
+                else "recursive"
+            )
+
             chunks.append({
-                "text": chunk,
+
+                "text": chunk_text,
+
                 "metadata": chunk_metadata
             })
 
@@ -222,17 +259,143 @@ def create_chunks(documents):
 
 
 # ============================================================
-# 4. TIMETABLE PARSER
+# 7. CALENDAR MONTH DETECTION
 # ============================================================
 
-def parse_timetable(pdf_path):
+MONTH_PATTERN = re.compile(
 
-    timetable_documents = []
+    r"(?im)^[ \t]*"
 
-    print(
-        f"\nParsing timetable: "
-        f"{os.path.basename(pdf_path)}"
+    r"(January|February|March|April|May|June|"
+    r"July|August|September|October|November|December)"
+
+    r"[ \t]+(\d{4})"
+
+    r"[ \t]+Date[ \t]+"
+
+    r"(?:Description|Events?)"
+)
+
+
+# ============================================================
+# 8. CALENDAR PAGE CHUNKING
+# ============================================================
+
+def chunk_calendar_page(text, metadata):
+
+    chunks = []
+
+    matches = list(
+        MONTH_PATTERN.finditer(text)
     )
+
+    # Fallback for unidentified calendar layouts
+
+    if not matches:
+
+        fallback_metadata = metadata.copy()
+
+        fallback_metadata["chunk_type"] = (
+            "calendar_fallback"
+        )
+
+        return [
+
+            {
+                "text": chunk_text,
+                "metadata": fallback_metadata.copy()
+            }
+
+            for chunk_text in recursive_split(
+                text,
+                "general"
+            )
+        ]
+
+    # Preserve calendar heading information
+
+    header = text[:matches[0].start()].strip()
+
+    header = re.sub(
+        r"[ \t]+",
+        " ",
+        header
+    )
+
+    for index, match in enumerate(matches):
+
+        month = match.group(1).title()
+
+        year = match.group(2)
+
+        start = match.start()
+
+        if index + 1 < len(matches):
+
+            end = matches[index + 1].start()
+
+        else:
+
+            end = len(text)
+
+        month_text = text[start:end].strip()
+
+        if not month_text:
+            continue
+
+        calendar_metadata = metadata.copy()
+
+        calendar_metadata.update({
+
+            "month": month,
+
+            "year": year,
+
+            "chunk_type": "calendar_month"
+        })
+
+        academic_year = metadata.get(
+            "academic_year",
+            "Unknown"
+        )
+
+        calendar_text = (
+
+            "Academic Calendar\n"
+
+            f"Academic Year: {academic_year}\n"
+
+            f"Month: {month} {year}\n"
+
+            f"{header}\n\n"
+
+            f"{month_text}"
+        )
+
+        chunks.append({
+
+            "text": calendar_text,
+
+            "metadata": calendar_metadata
+        })
+
+    return chunks
+
+
+# ============================================================
+# 9. CALENDAR PDF PROCESSING
+# ============================================================
+
+def chunk_calendar_pdf(pdf_path, documents):
+
+    chunks = []
+
+    pages_by_number = {
+
+        doc["metadata"]["page"]: doc
+
+        for doc in documents
+    }
 
     with pdfplumber.open(pdf_path) as pdf:
 
@@ -241,740 +404,1332 @@ def parse_timetable(pdf_path):
             start=1
         ):
 
-            tables = page.extract_tables()
+            document = pages_by_number.get(
+                page_number
+            )
 
-            if not tables:
+            if not document:
                 continue
 
-            for table in tables:
+            metadata = document["metadata"].copy()
 
-                if not table:
-                    continue
+            try:
 
-                # ------------------------------------------------
-                # Carry course information across rows
-                # ------------------------------------------------
+                layout_text = page.extract_text(
+                    layout=True
+                )
 
-                current_course_code = ""
-                current_course = ""
+            except Exception as error:
 
-                for row in table:
+                print(
+                    f"Calendar extraction error "
+                    f"on page {page_number}: {error}"
+                )
 
-                    if not row:
-                        continue
+                layout_text = ""
 
-                    # ------------------------------------------------
-                    # Clean cells
-                    # ------------------------------------------------
+            text = layout_text or document["text"]
 
-                    cells = []
+            page_chunks = chunk_calendar_page(
+                text,
+                metadata
+            )
 
-                    for cell in row:
+            chunks.extend(page_chunks)
 
-                        if cell is None:
-                            cells.append("")
-                        else:
-                            cells.append(
-                                str(cell).strip()
-                            )
+            if hasattr(page, "close"):
 
-                    # Remove completely empty cells
-                    cells = [
-                        cell
-                        for cell in cells
-                        if cell
+                page.close()
+
+    return chunks
+
+
+# ============================================================
+# 10. REPAIR MERGED TIMETABLE CELLS
+# ============================================================
+
+def extract_table_rows(table, pdf_page):
+
+    active_cells = {}
+
+    rows = table.extract()
+
+    original_words = None
+
+    for row_info, raw_row in zip(
+        table.rows,
+        rows
+    ):
+
+        if not raw_row:
+            continue
+
+        cells = [
+
+            " ".join(str(cell).split())
+
+            if cell is not None else ""
+
+            for cell in raw_row
+        ]
+
+        if len(cells) not in (4, 5):
+
+            yield cells
+
+            continue
+
+        course_index = len(cells) - 4
+
+        title_index = len(cells) - 3
+
+        # Recover vertically merged course cells
+
+        for index in (course_index, title_index):
+
+            box = row_info.cells[index]
+
+            if box is not None:
+
+                active_cells[index] = (
+                    cells[index],
+                    box[3]
+                )
+
+            elif index in active_cells:
+
+                previous_value, bottom = (
+                    active_cells[index]
+                )
+
+                if bottom >= row_info.bbox[3] - 0.1:
+
+                    cells[index] = previous_value
+
+        # Correct split registration identifiers
+        # only when confirmed by original PDF text
+
+        if len(cells) == 5:
+
+            match = re.fullmatch(
+                r"(\d)\s+([A-Z]{2,6}\d{3,4})",
+                cells[1]
+            )
+
+            if match:
+
+                candidate_id = (
+                    cells[0] + match.group(1)
+                )
+
+                candidate_course = match.group(2)
+
+                top = row_info.bbox[1]
+
+                bottom = row_info.bbox[3]
+
+                if original_words is None:
+
+                    original_words = (
+                        pdf_page.get_text("words")
+                    )
+
+                row_words = [
+
+                    word[4]
+
+                    for word in original_words
+
+                    if top < (
+                        word[1] + word[3]
+                    ) / 2 < bottom
+                ]
+
+                if (
+                    candidate_id in row_words
+                    and candidate_course in row_words
+                ):
+
+                    cells[0] = candidate_id
+
+                    cells[1] = candidate_course
+
+        yield cells
+
+
+# ============================================================
+# 11. TIMETABLE ROW PARSING
+# ============================================================
+
+def parse_timetable_row(row, metadata):
+
+    if not row:
+        return None
+
+    cells = [
+
+        " ".join(str(cell).split())
+
+        if cell is not None else ""
+
+        for cell in row
+    ]
+
+    # Student-specific timetable
+
+    if len(cells) == 5:
+
+        (
+            registration_no,
+            course_code,
+            course_name,
+            exam_date,
+            session
+        ) = cells
+
+        timetable_type = "student_timetable"
+
+        if not re.fullmatch(
+            r"(?:\d{10}|[A-Za-z0-9]{15})",
+            registration_no
+        ):
+
+            return None
+
+    # General timetable
+
+    elif len(cells) == 4:
+
+        (
+            course_code,
+            course_name,
+            exam_date,
+            session
+        ) = cells
+
+        registration_no = ""
+
+        timetable_type = "general_timetable"
+
+    else:
+
+        return None
+
+    # Validate course code
+
+    course_code = course_code.upper()
+
+    if not re.fullmatch(
+        r"(?:\d{2})?[A-Z]{2,6}\d{3,4}",
+        course_code
+    ):
+
+        return None
+
+    # Validate examination date
+
+    if not re.fullmatch(
+        r"\d{2}[-/]\d{2}[-/]\d{4}",
+        exam_date
+    ):
+
+        return None
+
+    # Validate session
+
+    session = session.upper()
+
+    if session not in {"AN", "FN"}:
+
+        return None
+
+    if not course_name:
+
+        return None
+
+    row_metadata = metadata.copy()
+
+    row_metadata.update({
+
+        "document_type": "timetable",
+
+        "chunk_type": "timetable_record",
+
+        "timetable_type": timetable_type,
+
+        "course_code": course_code,
+
+        "course": course_name,
+
+        "exam_date": exam_date,
+
+        "session": session
+    })
+
+    lines = [
+
+        "Examination Timetable",
+
+        f"Course Code: {course_code}",
+
+        f"Course: {course_name}",
+
+        f"Exam Date: {exam_date}",
+
+        f"Session: {session}"
+    ]
+
+    if registration_no:
+
+        row_metadata["registration_no"] = (
+            registration_no
+        )
+
+        lines.insert(
+            1,
+            f"Registration Number: {registration_no}"
+        )
+
+    return {
+
+        "text": "\n".join(lines),
+
+        "metadata": row_metadata
+    }
+
+
+# ============================================================
+# 12. TIMETABLE PDF PROCESSING
+# ============================================================
+
+def chunk_timetable_pdf(pdf_path, documents):
+
+    chunks = []
+
+    pages_by_number = {
+
+        doc["metadata"]["page"]: doc
+
+        for doc in documents
+    }
+
+    table_pages = 0
+
+    fallback_pages = 0
+
+    skipped_rows = 0
+
+    print(f"\nProcessing timetable: {pdf_path.name}")
+
+    with (
+        pdfplumber.open(pdf_path) as pdf,
+        pymupdf.open(pdf_path) as original_pdf
+    ):
+
+        for page_number, page in enumerate(
+            pdf.pages,
+            start=1
+        ):
+
+            # Show progress for large PDF files
+
+            if page_number % 25 == 0:
+
+                print(
+                    f"Processing page "
+                    f"{page_number}/{len(pdf.pages)}"
+                )
+
+            document = pages_by_number.get(
+                page_number
+            )
+
+            if not document:
+                continue
+
+            metadata = document["metadata"].copy()
+
+            page_records = []
+
+            # Structured extraction for digital PDFs
+
+            if metadata.get(
+                "extraction_method"
+            ) != "ocr":
+
+                try:
+
+                    tables = page.find_tables()
+
+                    original_page = original_pdf[
+                        page_number - 1
                     ]
 
-                    if not cells:
-                        continue
+                    for table in tables:
 
-                    row_text = " ".join(
-                        cells
-                    ).strip()
-
-                    if not row_text:
-                        continue
-
-                    # =================================================
-                    # COURSE CODE
-                    # =================================================
-
-                    course_match = re.search(
-                        r"\b[A-Z]{2,6}\d{4}\b",
-                        row_text
-                    )
-
-                    course_code = ""
-
-                    if course_match:
-
-                        course_code = (
-                            course_match.group(0)
-                        )
-
-                    # =================================================
-                    # DATE
-                    # =================================================
-
-                    date_match = re.search(
-                        r"\b\d{2}-\d{2}-\d{4}\b",
-                        row_text
-                    )
-
-                    exam_date = ""
-
-                    if date_match:
-
-                        exam_date = (
-                            date_match.group(0)
-                        )
-
-                    # =================================================
-                    # SESSION
-                    # =================================================
-
-                    session = ""
-
-                    if re.search(
-                        r"\bAN\b",
-                        row_text
-                    ):
-
-                        session = "AN"
-
-                    elif re.search(
-                        r"\bFN\b",
-                        row_text
-                    ):
-
-                        session = "FN"
-
-                    # =================================================
-                    # STUDENT-SPECIFIC TIMETABLE
-                    #
-                    # These rows contain more information and require
-                    # at least 5 cells.
-                    # =================================================
-
-                    registration_match = re.search(
-                        r"\b\d{10}\b",
-                        row_text
-                    )
-
-                    if (
-                        registration_match
-                        and len(cells) >= 5
-                    ):
-
-                        registration_no = (
-                            registration_match.group(0)
-                        )
-
-                        # ---------------------------------------------
-                        # Course code
-                        # ---------------------------------------------
-
-                        if course_code:
-
-                            current_course_code = (
-                                course_code
-                            )
-
-                        # ---------------------------------------------
-                        # Course name
-                        # ---------------------------------------------
-
-                        course = ""
-
-                        for cell in cells:
-
-                            if not cell:
-                                continue
-
-                            if re.fullmatch(
-                                r"\d{10}",
-                                cell
-                            ):
-                                continue
-
-                            if re.fullmatch(
-                                r"[A-Z]{2,6}\d{4}",
-                                cell
-                            ):
-                                continue
-
-                            if re.fullmatch(
-                                r"\d{2}-\d{2}-\d{4}",
-                                cell
-                            ):
-                                continue
-
-                            if cell in [
-                                "AN",
-                                "FN"
-                            ]:
-                                continue
-
-                            if len(cell) > 2:
-
-                                course = cell
-                                break
-
-                        if course:
-
-                            current_course = course
-
-                        # ---------------------------------------------
-                        # Only create record when date exists
-                        # ---------------------------------------------
-
-                        if (
-                            exam_date
-                            and current_course_code
+                        for row in extract_table_rows(
+                            table,
+                            original_page
                         ):
 
-                            text = (
-                                "Exam Type: "
-                                "Student Timetable\n"
-                                f"Registration Number: "
-                                f"{registration_no}\n"
-                                f"Course Code: "
-                                f"{current_course_code}\n"
-                                f"Course: "
-                                f"{current_course}\n"
-                                f"Exam Date: "
-                                f"{exam_date}\n"
-                                f"Session: "
-                                f"{session}\n"
-                                f"Source Page: "
-                                f"{page_number}"
+                            record = parse_timetable_row(
+                                row,
+                                metadata
                             )
 
-                            metadata = {
-                                "document_type":
-                                    "timetable",
+                            if record:
 
-                                "timetable_type":
-                                    "student_timetable",
-
-                                "registration_no":
-                                    registration_no,
-
-                                "course_code":
-                                    current_course_code,
-
-                                "course":
-                                    current_course,
-
-                                "exam_date":
-                                    exam_date,
-
-                                "session":
-                                    session,
-
-                                "page":
-                                    page_number,
-
-                                "source":
-                                    pdf_path
-                            }
-
-                            timetable_documents.append({
-                                "text": text,
-                                "metadata": metadata
-                            })
-
-                        # This row has been handled.
-                        continue
-
-                    # =================================================
-                    # GENERAL TIMETABLE
-                    #
-                    # General rows require at least 4 cells.
-                    #
-                    # Important:
-                    # Some rows contain the course code/name.
-                    # Following rows may contain ONLY date/session.
-                    # We therefore carry current_course_code/course.
-                    # =================================================
-
-                    if len(cells) >= 4:
-
-                        # ------------------------------------------------
-                        # Update current course if this row contains one
-                        # ------------------------------------------------
-
-                        if course_code:
-
-                            current_course_code = (
-                                course_code
-                            )
-
-                            # Find course name from cells
-                            course_candidates = []
-
-                            for cell in cells:
-
-                                if not cell:
-                                    continue
-
-                                if re.fullmatch(
-                                    r"[A-Z]{2,6}\d{4}",
-                                    cell
-                                ):
-                                    continue
-
-                                if re.fullmatch(
-                                    r"\d{2}-\d{2}-\d{4}",
-                                    cell
-                                ):
-                                    continue
-
-                                if cell in [
-                                    "AN",
-                                    "FN"
-                                ]:
-                                    continue
-
-                                if len(cell) > 2:
-
-                                    course_candidates.append(
-                                        cell
-                                    )
-
-                            if course_candidates:
-
-                                current_course = (
-                                    course_candidates[0]
+                                page_records.append(
+                                    record
                                 )
 
-                        # ------------------------------------------------
-                        # Create general timetable record
-                        # ------------------------------------------------
+                            else:
 
-                        if (
-                            exam_date
-                            and current_course_code
-                        ):
+                                row_text = " ".join(row)
 
-                            text = (
-                                "Exam Type: "
-                                "General Timetable\n"
-                                f"Course Code: "
-                                f"{current_course_code}\n"
-                                f"Course: "
-                                f"{current_course}\n"
-                                f"Exam Date: "
-                                f"{exam_date}\n"
-                                f"Session: "
-                                f"{session}\n"
-                                f"Source Page: "
-                                f"{page_number}"
-                            )
+                                if re.search(
+                                    r"\d{2}[-/]\d{2}[-/]\d{4}",
+                                    row_text
+                                ):
 
-                            metadata = {
-                                "document_type":
-                                    "timetable",
+                                    skipped_rows += 1
 
-                                "timetable_type":
-                                    "general_timetable",
+                                    print(
+                                        "Unparsed dated row "
+                                        f"on page {page_number}"
+                                    )
 
-                                "course_code":
-                                    current_course_code,
+                except Exception as error:
 
-                                "course":
-                                    current_course,
+                    print(
+                        f"Table extraction error "
+                        f"on page {page_number}: "
+                        f"{error}"
+                    )
 
-                                "exam_date":
-                                    exam_date,
+                    # Preserve page text when parsing fails
 
-                                "session":
-                                    session,
+                    page_records = []
 
-                                "page":
-                                    page_number,
+            # Add structured timetable records
 
-                                "source":
-                                    pdf_path
-                            }
+            if page_records:
 
-                            timetable_documents.append({
-                                "text": text,
-                                "metadata": metadata
-                            })
+                chunks.extend(page_records)
 
-    print(
-        f"Timetable records extracted: "
-        f"{len(timetable_documents)}"
-    )
+                table_pages += 1
 
-    return timetable_documents
+            else:
+
+                # Fallback for scanned timetable PDFs
+
+                fallback_pages += 1
+
+                split_texts = recursive_split(
+                    document["text"],
+                    "general"
+                )
+
+                for chunk_text in split_texts:
+
+                    fallback_metadata = metadata.copy()
+
+                    fallback_metadata["chunk_type"] = (
+                        "timetable_fallback"
+                    )
+
+                    chunks.append({
+
+                        "text": chunk_text,
+
+                        "metadata": fallback_metadata
+                    })
+
+            if hasattr(page, "close"):
+
+                page.close()
+
+    print(f"Structured table pages: {table_pages}")
+
+    print(f"Fallback pages: {fallback_pages}")
+
+    print(f"Unparsed dated rows: {skipped_rows}")
+
+    print(f"Timetable chunks: {len(chunks)}")
+
+    return chunks
 
 
 # ============================================================
-# 5. LOAD ALL DOCUMENTS
+# 13. LOW-QUALITY CHUNK FILTERING
 # ============================================================
 
-all_documents = []
+def filter_low_quality_chunks(chunks):
 
-for filename in sorted(
-    os.listdir(DATA_DIR)
-):
+    filtered_chunks = []
 
-    if not filename.lower().endswith(
-        ".pdf"
-    ):
-        continue
+    removed_count = 0
 
-    pdf_path = os.path.join(
-        DATA_DIR,
-        filename
-    )
+    for chunk in chunks:
 
-    # --------------------------------------------------------
-    # Calendar PDFs
-    # --------------------------------------------------------
+        text = chunk["text"].strip()
 
-    if filename in [
-        "academic_calendar_2026_27_odd_seniors.pdf",
-        "academic_calendar_2026_27_even_seniors.pdf"
-    ]:
+        metadata = chunk["metadata"]
 
-        calendar_documents = (
-            load_calendar_pdf(pdf_path)
+        chunk_type = metadata.get(
+            "chunk_type",
+            ""
         )
 
-        all_documents.extend(
-            calendar_documents
-        )
+        # Preserve structured timetable records
 
-        continue
+        if chunk_type == "timetable_record":
 
-    # --------------------------------------------------------
-    # Large timetable
-    # --------------------------------------------------------
+            filtered_chunks.append(chunk)
 
-    if filename == (
-        "cse_sessional_exam_timetable_april_2026_sem_iv_vi.pdf.pdf"
-    ):
+            continue
 
-        timetable_documents = (
-            parse_timetable(pdf_path)
-        )
+        # Remove empty chunks
 
-        all_documents.extend(
-            timetable_documents
-        )
+        if not text:
 
-        continue
+            removed_count += 1
 
-    # --------------------------------------------------------
-    # Normal PDFs
-    # --------------------------------------------------------
+            continue
 
-    documents = load_pdf(
-        pdf_path
-    )
+        # Remove isolated page numbers
 
-    print(
-        f"Loaded: {filename} | "
-        f"Pages: {len(documents)}"
-    )
+        if re.fullmatch(r"\d{1,4}", text):
 
-    all_documents.extend(
-        documents
-    )
+            removed_count += 1
 
+            continue
 
-# ============================================================
-# 6. SEPARATE DOCUMENT TYPES
-# ============================================================
+        # Remove punctuation-only chunks
 
-normal_documents = [
-    item
-    for item in all_documents
-    if item["metadata"].get(
-        "document_type"
-    ) == "normal"
-]
+        if not any(
+            char.isalnum()
+            for char in text
+        ):
 
-calendar_documents = [
-    item
-    for item in all_documents
-    if item["metadata"].get(
-        "document_type"
-    ) == "calendar"
-]
+            removed_count += 1
 
-timetable_documents = [
-    item
-    for item in all_documents
-    if item["metadata"].get(
-        "document_type"
-    ) == "timetable"
-]
+            continue
 
+        # Remove isolated single characters
 
-# ============================================================
-# 7. CHUNK NORMAL DOCUMENTS
-# ============================================================
+        if len(text) == 1:
 
-normal_chunks = create_chunks(
-    normal_documents
-)
+            removed_count += 1
 
+            continue
 
-# ============================================================
-# 8. FINAL DOCUMENT LIST
-# ============================================================
+        # Remove likely table-of-contents entries
 
-final_documents = (
-    normal_chunks
-    + calendar_documents
-    + timetable_documents
-)
-
-
-print("\n========================================")
-print("NORMAL DOCUMENTS")
-print("========================================")
-
-print(
-    f"Normal pages: "
-    f"{len(normal_documents)}"
-)
-
-print(
-    f"Normal chunks: "
-    f"{len(normal_chunks)}"
-)
-
-
-print("\n========================================")
-print("CALENDAR")
-print("========================================")
-
-print(
-    f"Calendar documents: "
-    f"{len(calendar_documents)}"
-)
-
-
-print("\n========================================")
-print("TIMETABLE")
-print("========================================")
-
-print(
-    f"Timetable records: "
-    f"{len(timetable_documents)}"
-)
-
-
-print("\n========================================")
-print("FINAL DOCUMENT COUNT")
-print("========================================")
-
-print(
-    f"Total documents to store: "
-    f"{len(final_documents)}"
-)
-
-
-# ============================================================
-# 9. PREPARE TEXT + METADATA
-# ============================================================
-
-texts = [
-    item["text"]
-    for item in final_documents
-]
-
-metadatas = [
-    item["metadata"]
-    for item in final_documents
-]
-
-
-# ============================================================
-# 10. LOAD MINILM EMBEDDING MODEL
-# ============================================================
-
-print("\nLoading embedding model...")
-
-model = SentenceTransformer(
-    "all-MiniLM-L6-v2"
-)
-
-
-# ============================================================
-# 11. CREATE EMBEDDINGS
-# ============================================================
-
-print("Creating embeddings...")
-
-embeddings = model.encode(
-    texts,
-    batch_size=64,
-    show_progress_bar=True,
-    normalize_embeddings=True
-)
-
-print(
-    f"Embedding shape: "
-    f"{embeddings.shape}"
-)
-
-
-# ============================================================
-# 12. CHROMADB
-# ============================================================
-
-client = chromadb.PersistentClient(
-    path=VECTOR_DB_DIR
-)
-
-try:
-
-    client.delete_collection(
-        name="college_knowledge"
-    )
-
-    print(
-        "Old collection deleted."
-    )
-
-except Exception:
-
-    print(
-        "No old collection found."
-    )
-
-
-collection = client.create_collection(
-    name="college_knowledge"
-)
-
-
-# ============================================================
-# 13. STORE DOCUMENTS
-# ============================================================
-
-BATCH_SIZE = 5000
-
-for start in range(
-    0,
-    len(texts),
-    BATCH_SIZE
-):
-
-    end = min(
-        start + BATCH_SIZE,
-        len(texts)
-    )
-
-    collection.add(
-        ids=[
-            str(i)
-            for i in range(
-                start,
-                end
+        if (
+            metadata.get("document_type") == "regulation"
+            and metadata.get("section")
+            and len(text) < 180
+            and re.fullmatch(
+                r"\d+(?:\.\d+)+\.?\s+"
+                r"[A-Za-z][^\n]*\s+\d{1,3}",
+                text
             )
-        ],
+        ):
 
-        documents=texts[
-            start:end
-        ],
+            removed_count += 1
 
-        metadatas=metadatas[
-            start:end
-        ],
+            continue
 
-        embeddings=embeddings[
-            start:end
-        ].tolist()
+        filtered_chunks.append(chunk)
+
+    print(
+        f"Low-quality chunks removed: "
+        f"{removed_count}"
+    )
+
+    return filtered_chunks
+
+
+# ============================================================
+# 14. TOKEN-AWARE CHUNK SPLITTING
+# ============================================================
+
+def validate_and_split_tokens(chunks):
+
+    print("\nLoading embedding tokenizer...")
+
+    model = SentenceTransformer(
+        EMBEDDING_MODEL
+    )
+
+    tokenizer = model.tokenizer
+
+    max_tokens = model.max_seq_length
+
+    special_tokens = (
+        tokenizer.num_special_tokens_to_add(
+            pair=False
+        )
+    )
+
+    token_budget = max_tokens - special_tokens
+
+    token_overlap = 30
+
+    if token_budget <= token_overlap:
+
+        raise ValueError(
+            "Invalid token budget."
+        )
+
+    final_chunks = []
+
+    oversized_count = 0
+
+    maximum_before = 0
+
+    maximum_after = 0
+
+    oversized_types = Counter()
+
+    print(
+        f"Embedding model token limit: {max_tokens}"
+    )
+
+    for index, chunk in enumerate(chunks, start=1):
+
+        if index % 2000 == 0:
+
+            print(
+                f"Validating chunk "
+                f"{index}/{len(chunks)}"
+            )
+
+        text = chunk["text"]
+
+        metadata = chunk["metadata"].copy()
+
+        tokens = tokenizer.encode(
+
+            text,
+
+            add_special_tokens=False,
+
+            truncation=False,
+
+            verbose=False
+        )
+
+        token_count = len(tokens) + special_tokens
+
+        maximum_before = max(
+            maximum_before,
+            token_count
+        )
+
+        # Preserve chunks within token limit
+
+        if token_count <= max_tokens:
+
+            metadata["token_count"] = token_count
+
+            metadata["chunk_length"] = len(text)
+
+            final_chunks.append({
+
+                "text": text,
+
+                "metadata": metadata
+            })
+
+            maximum_after = max(
+                maximum_after,
+                token_count
+            )
+
+            continue
+
+        # Split oversized chunks
+
+        oversized_count += 1
+
+        document_type = metadata.get(
+            "document_type",
+            "general"
+        )
+
+        oversized_types[document_type] += 1
+
+        # Keep month information in calendar chunks
+
+        prefix = ""
+
+        if document_type == "calendar":
+
+            month = metadata.get("month", "")
+
+            year = metadata.get("year", "")
+
+            academic_year = metadata.get(
+                "academic_year",
+                ""
+            )
+
+            prefix = (
+                "Academic Calendar\n"
+                f"Academic Year: {academic_year}\n"
+                f"Month: {month} {year}\n"
+            )
+
+        prefix_tokens = tokenizer.encode(
+
+            prefix,
+
+            add_special_tokens=False,
+
+            verbose=False
+        )
+
+        available_tokens = (
+            token_budget - len(prefix_tokens) - 4
+        )
+
+        if available_tokens <= token_overlap:
+
+            raise ValueError(
+                "Insufficient token space for prefix."
+            )
+
+        # Use original character offsets to preserve
+        # dates, punctuation and original capitalization
+
+        encoded = tokenizer(
+
+            text,
+
+            add_special_tokens=False,
+
+            truncation=False,
+
+            return_offsets_mapping=True,
+
+            verbose=False
+        )
+
+        offsets = encoded["offset_mapping"]
+
+        start = 0
+
+        part_number = 1
+
+        while start < len(offsets):
+
+            end = min(
+                start + available_tokens,
+                len(offsets)
+            )
+
+            char_start = offsets[start][0]
+
+            char_end = offsets[end - 1][1]
+
+            piece = text[
+                char_start:char_end
+            ].strip()
+
+            final_text = prefix + piece
+
+            final_count = len(
+
+                tokenizer.encode(
+
+                    final_text,
+
+                    add_special_tokens=True,
+
+                    truncation=False,
+
+                    verbose=False
+                )
+            )
+
+            # Ensure each split fits the model
+
+            while (
+                final_count > max_tokens
+                and end > start + 1
+            ):
+
+                end -= 1
+
+                char_end = offsets[end - 1][1]
+
+                piece = text[
+                    char_start:char_end
+                ].strip()
+
+                final_text = prefix + piece
+
+                final_count = len(
+
+                    tokenizer.encode(
+
+                        final_text,
+
+                        add_special_tokens=True,
+
+                        truncation=False,
+
+                        verbose=False
+                    )
+                )
+
+            if final_count > max_tokens:
+
+                raise ValueError(
+                    "Unable to split oversized chunk."
+                )
+
+            if piece:
+
+                split_metadata = metadata.copy()
+
+                split_metadata.update({
+
+                    "token_count": final_count,
+
+                    "chunk_length": len(final_text),
+
+                    "token_split": True,
+
+                    "part_number": part_number
+                })
+
+                final_chunks.append({
+
+                    "text": final_text,
+
+                    "metadata": split_metadata
+                })
+
+                maximum_after = max(
+                    maximum_after,
+                    final_count
+                )
+
+                part_number += 1
+
+            if end >= len(offsets):
+
+                break
+
+            start = max(
+                start + 1,
+                end - token_overlap
+            )
+
+    print("\n" + "=" * 65)
+
+    print("TOKEN VALIDATION SUMMARY")
+
+    print("=" * 65)
+
+    print(f"Model Token Limit: {max_tokens}")
+
+    print(f"Maximum Tokens Before: {maximum_before}")
+
+    print(f"Maximum Tokens After: {maximum_after}")
+
+    print(f"Oversized Chunks Found: {oversized_count}")
+
+    print(
+        f"Chunks After Token Splitting: "
+        f"{len(final_chunks)}"
+    )
+
+    print("\nOversized Document Types:")
+
+    for document_type, count in oversized_types.items():
+
+        print(f"{document_type}: {count}")
+
+    remaining_oversized = sum(
+
+        1 for chunk in final_chunks
+
+        if chunk["metadata"]["token_count"] > max_tokens
     )
 
     print(
-        f"Stored documents: "
-        f"{start} - {end}"
+        f"Remaining Oversized Chunks: "
+        f"{remaining_oversized}"
     )
 
+    if remaining_oversized:
 
-# ============================================================
-# 14. FINAL CHROMADB CHECK
-# ============================================================
+        raise ValueError(
+            "Token validation failed."
+        )
 
-print("\n========================================")
-print("CHROMADB COMPLETE")
-print("========================================")
-
-print(
-    "Documents stored:",
-    collection.count()
-)
+    return final_chunks
 
 
 # ============================================================
-# 15. PSYC2071 CHECK
+# 15. DUPLICATE CHUNK REMOVAL
 # ============================================================
 
-print("\n========================================")
-print("PSYC2071 CHROMADB CHECK")
-print("========================================")
+def remove_duplicate_chunks(chunks):
 
-results = collection.get(
-    where={
-        "course_code": "PSYC2071"
+    seen = set()
+
+    unique_chunks = []
+
+    duplicate_count = 0
+
+    for chunk in chunks:
+
+        text = chunk["text"].strip()
+
+        metadata = chunk["metadata"].copy()
+
+        if not text:
+            continue
+
+        chunk_id = generate_chunk_id(
+            text,
+            metadata
+        )
+
+        if chunk_id in seen:
+
+            duplicate_count += 1
+
+            continue
+
+        seen.add(chunk_id)
+
+        metadata["chunk_id"] = chunk_id
+
+        metadata["chunk_length"] = len(text)
+
+        unique_chunks.append({
+
+            "text": text,
+
+            "metadata": metadata
+        })
+
+    print(
+        f"\nDuplicate chunks removed: "
+        f"{duplicate_count}"
+    )
+
+    return unique_chunks
+
+
+# ============================================================
+# 16. MAIN CHUNKING PIPELINE
+# ============================================================
+
+def create_chunks(documents):
+
+    all_chunks = []
+
+    grouped_documents = defaultdict(list)
+
+    # Group extracted pages by PDF source
+
+    for document in documents:
+
+        source = document["metadata"]["source"]
+
+        grouped_documents[source].append(
+            document
+        )
+
+    # Process each PDF separately
+
+    for source, pdf_documents in grouped_documents.items():
+
+        document_type = (
+            pdf_documents[0]["metadata"]["document_type"]
+        )
+
+        pdf_path = Path(DATA_DIR) / source
+
+        print("\n" + "-" * 65)
+
+        print(f"Chunking: {source}")
+
+        print(f"Document type: {document_type}")
+
+        file_chunks = []
+
+        # Calendar-specific processing
+
+        if document_type == "calendar":
+
+            file_chunks = chunk_calendar_pdf(
+                pdf_path,
+                pdf_documents
+            )
+
+        # Timetable-specific processing
+
+        elif document_type == "timetable":
+
+            file_chunks = chunk_timetable_pdf(
+                pdf_path,
+                pdf_documents
+            )
+
+        # Academic and general documents
+
+        else:
+
+            for document in pdf_documents:
+
+                document_chunks = (
+                    chunk_academic_document(
+                        document
+                    )
+                )
+
+                file_chunks.extend(
+                    document_chunks
+                )
+
+        print(
+            f"Generated chunks: {len(file_chunks)}"
+        )
+
+        all_chunks.extend(file_chunks)
+
+    print("\n" + "=" * 65)
+
+    print(
+        f"Chunks before filtering: "
+        f"{len(all_chunks)}"
+    )
+
+    # Quality filtering
+
+    filtered_chunks = filter_low_quality_chunks(
+        all_chunks
+    )
+
+    # Token validation and splitting
+
+    token_validated_chunks = validate_and_split_tokens(
+        filtered_chunks
+    )
+
+    # Remove duplicate chunks and generate IDs
+
+    unique_chunks = remove_duplicate_chunks(
+        token_validated_chunks
+    )
+
+    return unique_chunks
+
+
+# ============================================================
+# 17. CHUNK STATISTICS
+# ============================================================
+
+def print_chunk_summary(chunks):
+
+    print("\n" + "=" * 65)
+
+    print("FINAL CHUNKING SUMMARY")
+
+    print("=" * 65)
+
+    if not chunks:
+
+        print("No chunks generated.")
+
+        return
+
+    document_counts = Counter(
+
+        chunk["metadata"]["document_type"]
+
+        for chunk in chunks
+    )
+
+    chunk_type_counts = Counter(
+
+        chunk["metadata"]["chunk_type"]
+
+        for chunk in chunks
+    )
+
+    lengths = [
+
+        len(chunk["text"])
+
+        for chunk in chunks
+    ]
+
+    token_counts = [
+
+        chunk["metadata"].get("token_count", 0)
+
+        for chunk in chunks
+    ]
+
+    print(f"Total Unique Chunks: {len(chunks)}")
+
+    print(f"Minimum Chunk Length: {min(lengths)}")
+
+    print(f"Maximum Chunk Length: {max(lengths)}")
+
+    print(
+        f"Average Chunk Length: "
+        f"{sum(lengths) / len(lengths):.2f}"
+    )
+
+    print(
+        f"Minimum Token Count: {min(token_counts)}"
+    )
+
+    print(
+        f"Maximum Token Count: {max(token_counts)}"
+    )
+
+    print(
+        f"Average Token Count: "
+        f"{sum(token_counts) / len(token_counts):.2f}"
+    )
+
+    print("\nDOCUMENT TYPE DISTRIBUTION")
+
+    for document_type, count in document_counts.items():
+
+        print(f"{document_type}: {count}")
+
+    print("\nCHUNK TYPE DISTRIBUTION")
+
+    for chunk_type, count in chunk_type_counts.items():
+
+        print(f"{chunk_type}: {count}")
+
+    print("=" * 65)
+
+
+# ============================================================
+# 18. ACADEMIC CHUNK VERIFICATION
+# ============================================================
+
+def verify_academic_chunks(chunks):
+
+    print("\n" + "=" * 65)
+
+    print("ACADEMIC CHUNK VERIFICATION")
+
+    print("=" * 65)
+
+    # These section numbers are used only for testing
+
+    selected_sections = {
+        "7.7",
+        "13.1"
     }
-)
 
-print(
-    "PSYC2071 documents in ChromaDB:",
-    len(results["ids"])
-)
+    found_sections = set()
 
-if results["ids"]:
+    for chunk in chunks:
 
-    print("\nMetadata:")
-    print(
-        results["metadatas"][0]
+        metadata = chunk["metadata"]
+
+        if metadata.get(
+            "document_type"
+        ) != "regulation":
+
+            continue
+
+        section = metadata.get("section", "")
+
+        if section not in selected_sections:
+
+            continue
+
+        found_sections.add(section)
+
+        print(f"\nSection: {section}")
+
+        print(f"Page: {metadata['page']}")
+
+        print(
+            f"Token Count: "
+            f"{metadata.get('token_count', 0)}"
+        )
+
+        print("\nContent:")
+
+        print(chunk["text"][:1000])
+
+        print("-" * 65)
+
+    missing_sections = (
+        selected_sections - found_sections
     )
 
-    print("\nDocument:")
-    print(
-        results["documents"][0]
-    )
+    if missing_sections:
+
+        print(
+            "Sections requiring inspection:",
+            sorted(missing_sections)
+        )
 
 
 # ============================================================
-# 16. CALENDAR CHECK
+# 19. SAVE PROCESSED CHUNKS
 # ============================================================
 
-print("\n========================================")
-print("CALENDAR CHECK")
-print("========================================")
+def save_chunks(chunks):
 
-calendar_results = collection.get(
-    where={
-        "document_type": "calendar"
-    }
-)
+    if not chunks:
 
-print(
-    "Calendar documents:",
-    len(calendar_results["ids"])
-)
+        raise ValueError(
+            "Cannot save an empty chunk collection."
+        )
+
+    PROCESSED_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    temporary_file = (
+        PROCESSED_DIR / "chunks.tmp"
+    )
+
+    # Write to temporary file first
+
+    with open(
+        temporary_file,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+
+            chunks,
+
+            file,
+
+            ensure_ascii=False,
+
+            indent=2
+        )
+
+    # Replace only after successful writing
+
+    temporary_file.replace(CHUNKS_FILE)
+
+    file_size = (
+        CHUNKS_FILE.stat().st_size / (1024 * 1024)
+    )
+
+    print("\n" + "=" * 65)
+
+    print("CHUNK STORAGE SUMMARY")
+
+    print("=" * 65)
+
+    print("Chunks saved successfully.")
+
+    print(f"Location: {CHUNKS_FILE}")
+
+    print(f"Total saved chunks: {len(chunks)}")
+
+    print(f"File size: {file_size:.2f} MB")
 
 
-for document, metadata in zip(
-    calendar_results["documents"][:10],
-    calendar_results["metadatas"][:10]
-):
+# ============================================================
+# 20. LOAD SAVED CHUNKS
+# ============================================================
 
-    print("\n----------------------------------------")
+def load_saved_chunks():
 
-    print("Metadata:")
-    print(metadata)
+    if not CHUNKS_FILE.exists():
 
-    print("\nDocument:")
-    print(document[:500])
+        raise FileNotFoundError(
+            "chunks.json not found. "
+            "Run the chunking pipeline first."
+        )
+
+    with open(
+        CHUNKS_FILE,
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        chunks = json.load(file)
+
+    print(
+        f"Loaded {len(chunks)} saved chunks."
+    )
+
+    return chunks
+
+
+# ============================================================
+# 21. EXECUTE CHUNKING PIPELINE
+# ============================================================
+
+if __name__ == "__main__":
+
+    print("\n" + "=" * 65)
+
+    print("GITAM COLLEGE KNOWLEDGE ASSISTANT")
+
+    print("DOCUMENT CHUNKING PIPELINE")
+
+    print("=" * 65)
+
+    # Step 1: Load PDF documents
+
+    print("\nStarting PDF extraction...")
+
+    documents = load_all_pdfs()
+
+    if not documents:
+
+        raise SystemExit(
+            "No documents were extracted."
+        )
+
+    # Step 2: Create chunks
+
+    print("\nStarting document chunking...")
+
+    chunks = create_chunks(documents)
+
+    if not chunks:
+
+        raise SystemExit(
+            "No chunks were generated."
+        )
+
+    # Step 3: Display statistics
+
+    print_chunk_summary(chunks)
+
+    # Step 4: Verify academic sections
+
+    verify_academic_chunks(chunks)
+
+    # Step 5: Save chunks
+
+    save_chunks(chunks)
+
+    print("\n" + "=" * 65)
+
+    print("CHUNKING COMPLETED SUCCESSFULLY")
+
+    print("Existing ChromaDB remains unchanged.")
+
+    print("=" * 65)
