@@ -16,6 +16,34 @@ The system is designed to improve information accessibility, reduce manual docum
 
 ---
 
+## Application Preview
+
+### 1. Interactive Chat Interface
+
+Students can ask academic questions or explore suggested queries through the Streamlit interface.
+
+![Application Homepage](assets/screenshots/homepage.png)
+
+### 2. Academic Question Answering
+
+The assistant provides document-grounded answers with references to the original document, page number and section.
+
+![Academic Answer](assets/screenshots/academic_answer.png)
+
+### 3. Examination Timetable Retrieval
+
+Structured metadata retrieval identifies matching examination dates, course codes and sessions with supporting references.
+
+![Examination Timetable](assets/screenshots/timetable.png)
+
+### 4. Out-of-Scope Question Handling
+
+The assistant returns a fallback response when the available academic documents do not support an answer.
+
+![Fallback Response](assets/screenshots/fallback.png)
+
+---
+
 ## Key Features
 
 - Hybrid semantic and keyword-based information retrieval
